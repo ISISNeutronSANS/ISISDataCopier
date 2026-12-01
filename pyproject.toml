@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isis-data-copier"
+version = "1.0.0"
+description = "System service to watch ISIS SANS lastrun.txt files, copy and verify NeXus data locally, and enforce storage quotas."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[project.scripts]
+isis-data-copier = "isis_data_copier.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

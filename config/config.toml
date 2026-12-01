@@ -1,0 +1,71 @@
+# ISIS SANS Data Copier configuration
+# Installed location: /etc/isis-data-copier/config.toml
+#
+# After editing this file, reload the service without restarting:
+#   sudo systemctl reload isis-data-copier.service
+# Or restart it:
+#   sudo systemctl restart isis-data-copier.service
+
+[service]
+# How often to check each instrument's lastrun.txt for changes (seconds).
+poll_interval_seconds = 30
+
+# How often to run a periodic local-folder size check across all enabled instruments (seconds).
+# Note: quota cleanup also runs automatically right after each newly copied dataset.
+cleanup_interval_seconds = 300
+
+# Default maximum local storage size per instrument in GiB (1 GB = 1024^3 bytes).
+# Can be overridden per instrument via max_size_gb.
+default_max_size_gb = 500
+
+# Persistent state file tracking the last observed/copied run per instrument.
+state_file = "/var/lib/isis-data-copier/state.json"
+
+# Logging verbosity: DEBUG, INFO, WARNING, ERROR, CRITICAL
+log_level = "INFO"
+
+# If false, on first startup with no saved state, record the current lastrun.txt
+# value and wait for the next change. Set true to also copy the current run on startup.
+copy_on_startup = false
+
+# Retry settings in case lastrun.txt updates slightly before the .nxs file finishes flushing.
+copy_retries = 3
+copy_retry_delay_seconds = 5
+
+# Read/write buffer size in bytes for copying and SHA-256 verification (default 4 MiB).
+chunk_size_bytes = 4194304
+
+# ---------------------------------------------------------------------------
+# ISIS SANS Instruments (LARMOR, SANS2D, ZOOM)
+# Set enabled = true on each instrument you want this host to watch.
+# ---------------------------------------------------------------------------
+
+[[instruments]]
+name = "LARMOR"
+enabled = true
+lastrun_file = "/ISISData/LARMOR/Instrument/logs/lastrun.txt"
+archive_dir = "/ISISData/LARMOR/Instrument/data/cycle_26_4"
+local_dir = "/LocalData/LARMOR"
+max_size_gb = 500
+run_number_digits = 8
+file_extension = ".nxs"
+
+[[instruments]]
+name = "SANS2D"
+enabled = false
+lastrun_file = "/ISISData/SANS2D/Instrument/logs/lastrun.txt"
+archive_dir = "/ISISData/SANS2D/Instrument/data/cycle_26_4"
+local_dir = "/LocalData/SANS2D"
+max_size_gb = 500
+run_number_digits = 8
+file_extension = ".nxs"
+
+[[instruments]]
+name = "ZOOM"
+enabled = false
+lastrun_file = "/ISISData/ZOOM/Instrument/logs/lastrun.txt"
+archive_dir = "/ISISData/ZOOM/Instrument/data/cycle_26_4"
+local_dir = "/LocalData/ZOOM"
+max_size_gb = 500
+run_number_digits = 8
+file_extension = ".nxs"

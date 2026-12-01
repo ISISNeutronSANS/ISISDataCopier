@@ -1,0 +1,25 @@
+[Unit]
+Description=ISIS SANS Data Copier Service
+Documentation=file:///opt/isis-data-copier/README.md
+After=network-online.target remote-fs.target
+Wants=network-online.target remote-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/isis-data-copier --config /etc/isis-data-copier/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=0
+Environment=PYTHONUNBUFFERED=1
+StateDirectory=isis-data-copier
+# Uncomment to run under a dedicated non-root user with read access to /ISISData
+# and write access to /LocalData and /var/lib/isis-data-copier:
+# User=isis-copier
+# Group=isis-copier
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=isis-data-copier
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,294 @@
+"""Unit and integration tests for ISIS Data Copier."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from isis_data_copier.cli import main as cli_main
+from isis_data_copier.config import BYTES_PER_GB, ConfigError, load_config
+from isis_data_copier.copier import CopyVerificationError, copy_and_verify, sha256_file
+from isis_data_copier.lastrun import candidate_filenames, parse_lastrun_content
+from isis_data_copier.quota import enforce_quota
+from isis_data_copier.service import ISISDataCopierService
+
+
+class TestConfig(unittest.TestCase):
+    def test_load_default_repo_config(self) -> None:
+        repo_cfg = Path(__file__).resolve().parent.parent / "config" / "config.toml"
+        cfg = load_config(repo_cfg)
+        self.assertEqual(cfg.poll_interval_seconds, 30.0)
+        self.assertEqual(cfg.default_max_size_gb, 500.0)
+        names = [i.name for i in cfg.instruments]
+        self.assertEqual(names, ["LARMOR", "SANS2D", "ZOOM"])
+        self.assertEqual([i.name for i in cfg.enabled_instruments], ["LARMOR"])
+        larmor = cfg.instruments[0]
+        self.assertEqual(larmor.lastrun_file, Path("/ISISData/LARMOR/Instrument/logs/lastrun.txt"))
+        self.assertEqual(larmor.archive_dir, Path("/ISISData/LARMOR/Instrument/data/cycle_26_4"))
+        self.assertEqual(larmor.local_dir, Path("/LocalData/LARMOR"))
+        self.assertEqual(larmor.max_size_bytes, 500 * BYTES_PER_GB)
+
+    def test_duplicate_instrument_names_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "bad.toml"
+            cfg_path.write_text(
+                """
+                [[instruments]]
+                name = "LARMOR"
+                lastrun_file = "/a"
+                archive_dir = "/b"
+                local_dir = "/c"
+
+                [[instruments]]
+                name = "larmor"
+                lastrun_file = "/d"
+                archive_dir = "/e"
+                local_dir = "/f"
+                """,
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+    def test_invalid_poll_interval_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "bad.toml"
+            cfg_path.write_text(
+                """
+                [service]
+                poll_interval_seconds = 0
+
+                [[instruments]]
+                name = "LARMOR"
+                lastrun_file = "/a"
+                archive_dir = "/b"
+                local_dir = "/c"
+                """,
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+
+class TestLastRunParsing(unittest.TestCase):
+    def test_plain_zero_padded_number(self) -> None:
+        info = parse_lastrun_content("00087654\n")
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.run_number, "00087654")
+
+    def test_plain_unpadded_number(self) -> None:
+        info = parse_lastrun_content("  87654  ")
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.run_number, "87654")
+
+    def test_ibex_multicolumn_format(self) -> None:
+        info = parse_lastrun_content("LARMOR 00087654 0\n")
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.run_number, "00087654")
+
+    def test_prefixed_token(self) -> None:
+        info = parse_lastrun_content("LARMOR00087654")
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.run_number, "00087654")
+
+    def test_empty_returns_none(self) -> None:
+        self.assertIsNone(parse_lastrun_content("   \n  "))
+
+    def test_candidate_filenames(self) -> None:
+        self.assertEqual(
+            candidate_filenames("LARMOR", "87654", digits=8, extension=".nxs"),
+            ["LARMOR00087654.nxs", "LARMOR87654.nxs"],
+        )
+        self.assertEqual(
+            candidate_filenames("SANS2D", "00087654", digits=8, extension=".nxs"),
+            ["SANS2D00087654.nxs", "SANS2D87654.nxs"],
+        )
+
+
+class TestCopier(unittest.TestCase):
+    def test_copy_and_verify_success_and_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "archive" / "LARMOR00012345.nxs"
+            src.parent.mkdir(parents=True)
+            payload = b"NeXus-test-payload-" * 5000
+            src.write_bytes(payload)
+            os.utime(src, (1_700_000_000, 1_700_000_000))
+
+            dest_dir = root / "local"
+            result = copy_and_verify(src, dest_dir, chunk_size=1024)
+            self.assertFalse(result.skipped)
+            self.assertEqual(result.destination, dest_dir / "LARMOR00012345.nxs")
+            self.assertEqual(result.size_bytes, len(payload))
+            self.assertEqual(result.destination.read_bytes(), payload)
+            self.assertEqual(int(result.destination.stat().st_mtime), 1_700_000_000)
+
+            # Second call should recognize identical file and skip copy.
+            second = copy_and_verify(src, dest_dir, chunk_size=1024)
+            self.assertTrue(second.skipped)
+            self.assertEqual(second.sha256, result.sha256)
+
+    def test_verification_failure_cleans_up_temp_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "LARMOR00012345.nxs"
+            src.write_bytes(b"hello world")
+            dest_dir = root / "local"
+
+            with patch(
+                "isis_data_copier.copier.sha256_file",
+                return_value=("0" * 64, 11),
+            ):
+                with self.assertRaises(CopyVerificationError):
+                    copy_and_verify(src, dest_dir)
+
+            # Ensure no leftover .part files or partial destination file exist.
+            self.assertEqual(list(dest_dir.iterdir()), [])
+
+
+class TestQuota(unittest.TestCase):
+    def test_deletes_oldest_files_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "LARMOR"
+            local_dir.mkdir()
+
+            f1 = local_dir / "LARMOR00000001.nxs"
+            f2 = local_dir / "LARMOR00000002.nxs"
+            f3 = local_dir / "LARMOR00000003.nxs"
+
+            for f, mtime in ((f1, 1000), (f2, 2000), (f3, 3000)):
+                f.write_bytes(b"x" * 1000)
+                os.utime(f, (mtime, mtime))
+
+            result = enforce_quota(local_dir, max_bytes=2000)
+            self.assertEqual(result.initial_bytes, 3000)
+            self.assertEqual(result.final_bytes, 2000)
+            self.assertEqual(result.deleted_files, (f1,))
+            self.assertFalse(f1.exists())
+            self.assertTrue(f2.exists())
+            self.assertTrue(f3.exists())
+
+    def test_protects_newly_copied_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "ZOOM"
+            local_dir.mkdir()
+
+            f_old = local_dir / "ZOOM00000001.nxs"
+            f_new = local_dir / "ZOOM00000002.nxs"
+            f_old.write_bytes(b"a" * 500)
+            f_new.write_bytes(b"b" * 1500)
+            os.utime(f_old, (1000, 1000))
+            os.utime(f_new, (2000, 2000))
+
+            result = enforce_quota(local_dir, max_bytes=1000, protected_files={f_new})
+            self.assertEqual(result.deleted_files, (f_old,))
+            self.assertFalse(f_old.exists())
+            self.assertTrue(f_new.exists())
+
+
+class TestServiceEndToEnd(unittest.TestCase):
+    def test_multi_instrument_watch_copy_and_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / "state.json"
+
+            # Set up LARMOR and SANS2D directories
+            instruments = {}
+            for name in ("LARMOR", "SANS2D", "ZOOM"):
+                lastrun = root / "ISISData" / name / "Instrument" / "logs" / "lastrun.txt"
+                archive = root / "ISISData" / name / "Instrument" / "data" / "cycle_26_4"
+                local = root / "LocalData" / name
+                lastrun.parent.mkdir(parents=True)
+                archive.mkdir(parents=True)
+                local.mkdir(parents=True)
+                lastrun.write_text("00000100\n", encoding="utf-8")
+                instruments[name] = (lastrun, archive, local)
+
+            # Tiny max_size_gb (~2000 bytes) to trigger quota cleanup during test
+            tiny_gb = 2000 / BYTES_PER_GB
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+                [service]
+                poll_interval_seconds = 1
+                cleanup_interval_seconds = 1
+                state_file = "{state_file}"
+                copy_on_startup = false
+                copy_retries = 0
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{instruments['LARMOR'][0]}"
+                archive_dir = "{instruments['LARMOR'][1]}"
+                local_dir = "{instruments['LARMOR'][2]}"
+                max_size_gb = {tiny_gb}
+
+                [[instruments]]
+                name = "SANS2D"
+                enabled = true
+                lastrun_file = "{instruments['SANS2D'][0]}"
+                archive_dir = "{instruments['SANS2D'][1]}"
+                local_dir = "{instruments['SANS2D'][2]}"
+                max_size_gb = {tiny_gb}
+
+                [[instruments]]
+                name = "ZOOM"
+                enabled = true
+                lastrun_file = "{instruments['ZOOM'][0]}"
+                archive_dir = "{instruments['ZOOM'][1]}"
+                local_dir = "{instruments['ZOOM'][2]}"
+                max_size_gb = {tiny_gb}
+                """,
+                encoding="utf-8",
+            )
+
+            # Pre-seed an old file in LARMOR local_dir
+            old_larmor = instruments["LARMOR"][2] / "LARMOR00000099.nxs"
+            old_larmor.write_bytes(b"o" * 1500)
+            os.utime(old_larmor, (1000, 1000))
+
+            cfg = load_config(cfg_path)
+            svc = ISISDataCopierService(cfg, config_path=cfg_path)
+
+            # First poll establishes baseline without copying
+            svc.run_once(check_quotas=True)
+            self.assertTrue(old_larmor.exists())
+
+            # Now simulate new completed runs on LARMOR (101) and SANS2D (102)
+            larmor_nxs = instruments["LARMOR"][1] / "LARMOR00000101.nxs"
+            larmor_nxs.write_bytes(b"n" * 1200)
+            os.utime(larmor_nxs, (2000, 2000))
+            instruments["LARMOR"][0].write_text("00000101\n", encoding="utf-8")
+
+            sans2d_nxs = instruments["SANS2D"][1] / "SANS2D00000102.nxs"
+            sans2d_nxs.write_bytes(b"s" * 900)
+            instruments["SANS2D"][0].write_text("SANS2D 102 0\n", encoding="utf-8")
+
+            svc.run_once(check_quotas=True)
+
+            copied_larmor = instruments["LARMOR"][2] / "LARMOR00000101.nxs"
+            copied_sans2d = instruments["SANS2D"][2] / "SANS2D00000102.nxs"
+
+            self.assertTrue(copied_larmor.is_file())
+            self.assertEqual(sha256_file(copied_larmor), sha256_file(larmor_nxs))
+            # Quota (2000 bytes) should have deleted the older 1500-byte LARMOR file
+            self.assertFalse(old_larmor.exists())
+
+            self.assertTrue(copied_sans2d.is_file())
+            self.assertEqual(sha256_file(copied_sans2d), sha256_file(sans2d_nxs))
+
+            # Validate CLI --validate-config works
+            exit_code = cli_main(["--config", str(cfg_path), "--validate-config"])
+            self.assertEqual(exit_code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

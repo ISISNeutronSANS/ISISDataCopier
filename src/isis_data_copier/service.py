@@ -1,0 +1,280 @@
+"""Main polling and quota-enforcement service loop."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import signal
+import threading
+import time
+
+from .config import AppConfig, InstrumentConfig, load_config
+from .copier import CopyResult, CopyVerificationError, copy_and_verify, find_data_file
+from .lastrun import candidate_filenames, read_lastrun_file
+from .quota import QuotaResult, enforce_quota
+from .state import StateStore
+
+logger = logging.getLogger(__name__)
+
+
+class ISISDataCopierService:
+    """Watches configured ISIS instruments, copies & verifies new runs, and enforces quotas."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        config_path: Path | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.stop_event = stop_event or threading.Event()
+        self._reload_requested = threading.Event()
+        self.state = StateStore(config.state_file)
+        self.state.load()
+        self._last_cleanup_time = 0.0
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+
+    def request_reload(self) -> None:
+        self._reload_requested.set()
+
+    def _maybe_reload_config(self) -> None:
+        if not self._reload_requested.is_set():
+            return
+        self._reload_requested.clear()
+        if self.config_path is None:
+            logger.warning("Reload requested but no config_path was provided")
+            return
+        try:
+            new_config = load_config(self.config_path)
+            logging.getLogger().setLevel(getattr(logging, new_config.log_level, logging.INFO))
+            if new_config.state_file != self.config.state_file:
+                self.state = StateStore(new_config.state_file)
+                self.state.load()
+            self.config = new_config
+            logger.info(
+                "Reloaded configuration from %s (%d enabled instruments, poll=%ss)",
+                self.config_path,
+                len(self.config.enabled_instruments),
+                self.config.poll_interval_seconds,
+            )
+        except Exception as exc:
+            logger.error("Failed to reload configuration from %s: %s", self.config_path, exc)
+
+    def poll_instrument(self, inst: InstrumentConfig) -> CopyResult | None:
+        """Check a single instrument's lastrun.txt and copy/verify data if changed."""
+        try:
+            info = read_lastrun_file(inst.lastrun_file)
+        except FileNotFoundError:
+            logger.warning("[%s] lastrun file not found: %s", inst.name, inst.lastrun_file)
+            return None
+        except OSError as exc:
+            logger.warning("[%s] Could not read lastrun file %s: %s", inst.name, inst.lastrun_file, exc)
+            return None
+
+        if info is None:
+            logger.warning("[%s] lastrun file %s is empty or unparseable", inst.name, inst.lastrun_file)
+            return None
+
+        prev = self.state.get(inst.name)
+        if prev is None and not self.config.copy_on_startup:
+            self.state.update(inst.name, info.raw_content, info.run_number)
+            logger.info(
+                "[%s] Recorded initial baseline lastrun=%s (waiting for next change)",
+                inst.name,
+                info.run_number,
+            )
+            return None
+
+        if (
+            prev is not None
+            and prev.last_raw_content == info.raw_content
+            and prev.last_run_number == info.run_number
+        ):
+            logger.debug("[%s] No change in lastrun (%s)", inst.name, info.run_number)
+            return None
+
+        prev_label = prev.last_run_number if prev is not None else "<startup>"
+        logger.info(
+            "[%s] Detected lastrun change: %s -> %s",
+            inst.name,
+            prev_label,
+            info.run_number,
+        )
+
+        candidates = candidate_filenames(
+            prefix=inst.effective_prefix,
+            run_number=info.run_number,
+            digits=inst.run_number_digits,
+            extension=inst.file_extension,
+        )
+
+        attempts = self.config.copy_retries + 1
+        last_error: Exception | None = None
+
+        for attempt in range(1, attempts + 1):
+            source_file = find_data_file(inst.archive_dir, candidates)
+            if source_file is None:
+                logger.warning(
+                    "[%s] Attempt %d/%d: data file not found in %s (tried: %s)",
+                    inst.name,
+                    attempt,
+                    attempts,
+                    inst.archive_dir,
+                    ", ".join(candidates),
+                )
+            else:
+                try:
+                    result = copy_and_verify(
+                        source=source_file,
+                        dest_dir=inst.local_dir,
+                        chunk_size=self.config.chunk_size_bytes,
+                    )
+                    if result.skipped:
+                        logger.info(
+                            "[%s] %s already present and verified in %s (%d bytes, sha256=%s)",
+                            inst.name,
+                            source_file.name,
+                            inst.local_dir,
+                            result.size_bytes,
+                            result.sha256[:12],
+                        )
+                    else:
+                        logger.info(
+                            "[%s] Copied and verified %s -> %s (%d bytes, sha256=%s)",
+                            inst.name,
+                            result.source,
+                            result.destination,
+                            result.size_bytes,
+                            result.sha256[:12],
+                        )
+
+                    self.state.update(
+                        inst.name,
+                        info.raw_content,
+                        info.run_number,
+                        copied_file=result.destination,
+                    )
+                    self.enforce_instrument_quota(inst, protected_files={result.destination})
+                    return result
+                except (CopyVerificationError, OSError) as exc:
+                    last_error = exc
+                    logger.warning(
+                        "[%s] Attempt %d/%d failed copying %s: %s",
+                        inst.name,
+                        attempt,
+                        attempts,
+                        source_file,
+                        exc,
+                    )
+
+            if attempt < attempts:
+                if self.stop_event.wait(self.config.copy_retry_delay_seconds):
+                    return None
+
+        if last_error is not None:
+            logger.error(
+                "[%s] Failed to copy/verify run %s after %d attempts: %s",
+                inst.name,
+                info.run_number,
+                attempts,
+                last_error,
+            )
+        return None
+
+    def enforce_instrument_quota(
+        self,
+        inst: InstrumentConfig,
+        protected_files: set[Path] | None = None,
+    ) -> QuotaResult:
+        """Enforce the configured local storage limit for a single instrument."""
+        result = enforce_quota(
+            local_dir=inst.local_dir,
+            max_bytes=inst.max_size_bytes,
+            protected_files=protected_files,
+        )
+        if result.deleted_files:
+            freed_bytes = result.initial_bytes - result.final_bytes
+            logger.info(
+                "[%s] Quota cleanup in %s: deleted %d oldest file(s), freed %.2f MiB "
+                "(%.2f GiB -> %.2f GiB, limit %.2f GiB)",
+                inst.name,
+                inst.local_dir,
+                len(result.deleted_files),
+                freed_bytes / (1024 ** 2),
+                result.initial_bytes / (1024 ** 3),
+                result.final_bytes / (1024 ** 3),
+                inst.max_size_gb,
+            )
+            for deleted in result.deleted_files:
+                logger.info("[%s] Deleted oldest dataset: %s", inst.name, deleted)
+        else:
+            logger.debug(
+                "[%s] Quota check OK in %s (%.2f GiB / %.2f GiB)",
+                inst.name,
+                inst.local_dir,
+                result.final_bytes / (1024 ** 3),
+                inst.max_size_gb,
+            )
+        return result
+
+    def enforce_all_quotas(self) -> list[QuotaResult]:
+        """Run quota enforcement for every enabled instrument."""
+        results: list[QuotaResult] = []
+        for inst in self.config.enabled_instruments:
+            results.append(self.enforce_instrument_quota(inst))
+        self._last_cleanup_time = time.monotonic()
+        return results
+
+    def run_once(self, check_quotas: bool = True) -> None:
+        """Execute a single poll cycle across all enabled instruments."""
+        self._maybe_reload_config()
+        for inst in self.config.enabled_instruments:
+            if self.stop_event.is_set():
+                break
+            self.poll_instrument(inst)
+
+        if check_quotas and not self.stop_event.is_set():
+            now = time.monotonic()
+            if (
+                self._last_cleanup_time == 0.0
+                or (now - self._last_cleanup_time) >= self.config.cleanup_interval_seconds
+            ):
+                self.enforce_all_quotas()
+
+    def install_signal_handlers(self) -> None:
+        """Register SIGTERM, SIGINT, and SIGHUP handlers on the main thread."""
+        def _handle_stop(signum: int, _frame: object) -> None:
+            logger.info("Received signal %d; shutting down gracefully...", signum)
+            self.request_stop()
+
+        def _handle_reload(signum: int, _frame: object) -> None:
+            logger.info("Received signal %d; scheduling configuration reload...", signum)
+            self.request_reload()
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _handle_reload)
+
+    def run_forever(self) -> None:
+        """Run the polling and quota-enforcement loop until stopped."""
+        enabled = self.config.enabled_instruments
+        logger.info(
+            "Starting ISIS Data Copier service (poll=%ss, cleanup=%ss, instruments=%s)",
+            self.config.poll_interval_seconds,
+            self.config.cleanup_interval_seconds,
+            ", ".join(inst.name for inst in enabled) or "<none>",
+        )
+
+        while not self.stop_event.is_set():
+            cycle_start = time.monotonic()
+            self.run_once(check_quotas=True)
+            elapsed = time.monotonic() - cycle_start
+            sleep_for = max(0.0, self.config.poll_interval_seconds - elapsed)
+            if sleep_for > 0:
+                self.stop_event.wait(sleep_for)
+
+        logger.info("ISIS Data Copier service stopped.")
