@@ -49,6 +49,9 @@ class AppConfig:
     state_file: Path = DEFAULT_STATE_PATH
     log_level: str = "INFO"
     copy_on_startup: bool = False
+    file_check_attempts: int = 5
+    file_check_interval_seconds: float = 5.0
+    file_stability_seconds: float = 2.0
     copy_retries: int = 3
     copy_retry_delay_seconds: float = 5.0
     chunk_size_bytes: int = 4 * 1024 * 1024
@@ -129,6 +132,19 @@ def load_config(config_path: Path | str) -> AppConfig:
     copy_on_startup = service_raw.get("copy_on_startup", False)
     if not isinstance(copy_on_startup, bool):
         raise ConfigError("service.copy_on_startup must be a boolean")
+
+    file_check_attempts = _require_positive_int(
+        service_raw.get("file_check_attempts", 5),
+        "service.file_check_attempts",
+    )
+    file_check_interval = _require_positive_number(
+        service_raw.get("file_check_interval_seconds", 5.0),
+        "service.file_check_interval_seconds",
+    )
+    file_stability_seconds = _require_positive_number(
+        service_raw.get("file_stability_seconds", 2.0),
+        "service.file_stability_seconds",
+    )
 
     copy_retries = _require_non_negative_int(
         service_raw.get("copy_retries", 3),
@@ -218,6 +234,9 @@ def load_config(config_path: Path | str) -> AppConfig:
         state_file=state_file,
         log_level=log_level,
         copy_on_startup=copy_on_startup,
+        file_check_attempts=file_check_attempts,
+        file_check_interval_seconds=file_check_interval,
+        file_stability_seconds=file_stability_seconds,
         copy_retries=copy_retries,
         copy_retry_delay_seconds=copy_retry_delay,
         chunk_size_bytes=chunk_size_bytes,

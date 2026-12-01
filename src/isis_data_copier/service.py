@@ -9,7 +9,14 @@ import threading
 import time
 
 from .config import AppConfig, InstrumentConfig, load_config
-from .copier import CopyResult, CopyVerificationError, copy_and_verify, find_data_file
+from .copier import (
+    CopyResult,
+    CopyVerificationError,
+    SourceFileNotReadyError,
+    check_file_ready,
+    copy_and_verify,
+    wait_for_data_file,
+)
 from .lastrun import candidate_filenames, read_lastrun_file
 from .quota import QuotaResult, enforce_quota
 from .state import StateStore
@@ -111,64 +118,93 @@ class ISISDataCopierService:
             extension=inst.file_extension,
         )
 
+        def _log_missing(attempt: int, max_attempts: int) -> None:
+            if attempt < max_attempts:
+                logger.warning(
+                    "[%s] File check %d/%d: data file not found in %s (tried: %s); rechecking in %.1fs",
+                    inst.name,
+                    attempt,
+                    max_attempts,
+                    inst.archive_dir,
+                    ", ".join(candidates),
+                    self.config.file_check_interval_seconds,
+                )
+            else:
+                logger.error(
+                    "[%s] File check %d/%d: data file not found in %s (tried: %s); giving up for this poll",
+                    inst.name,
+                    attempt,
+                    max_attempts,
+                    inst.archive_dir,
+                    ", ".join(candidates),
+                )
+
+        source_file = wait_for_data_file(
+            archive_dir=inst.archive_dir,
+            filenames=candidates,
+            max_attempts=self.config.file_check_attempts,
+            interval_seconds=self.config.file_check_interval_seconds,
+            stop_event=self.stop_event,
+            on_missing=_log_missing,
+        )
+        if source_file is None:
+            return None
+
         attempts = self.config.copy_retries + 1
         last_error: Exception | None = None
 
         for attempt in range(1, attempts + 1):
-            source_file = find_data_file(inst.archive_dir, candidates)
-            if source_file is None:
+            try:
+                ready = check_file_ready(
+                    source=source_file,
+                    stability_seconds=self.config.file_stability_seconds,
+                    stop_event=self.stop_event,
+                )
+                if not ready:
+                    return None
+
+                result = copy_and_verify(
+                    source=source_file,
+                    dest_dir=inst.local_dir,
+                    chunk_size=self.config.chunk_size_bytes,
+                )
+                if result.skipped:
+                    logger.info(
+                        "[%s] %s already present and verified in %s (%d bytes, sha256=%s)",
+                        inst.name,
+                        source_file.name,
+                        inst.local_dir,
+                        result.size_bytes,
+                        result.sha256[:12],
+                    )
+                else:
+                    logger.info(
+                        "[%s] Copied and verified %s -> %s (%d bytes, sha256=%s)",
+                        inst.name,
+                        result.source,
+                        result.destination,
+                        result.size_bytes,
+                        result.sha256[:12],
+                    )
+
+                self.state.update(
+                    inst.name,
+                    info.raw_content,
+                    info.run_number,
+                    copied_file=result.destination,
+                )
+                self.enforce_instrument_quota(inst, protected_files={result.destination})
+                return result
+            except (SourceFileNotReadyError, CopyVerificationError, OSError) as exc:
+                last_error = exc
                 logger.warning(
-                    "[%s] Attempt %d/%d: data file not found in %s (tried: %s)",
+                    "[%s] Attempt %d/%d failed for %s: %s",
                     inst.name,
                     attempt,
                     attempts,
-                    inst.archive_dir,
-                    ", ".join(candidates),
+                    source_file,
+                    exc,
                 )
-            else:
-                try:
-                    result = copy_and_verify(
-                        source=source_file,
-                        dest_dir=inst.local_dir,
-                        chunk_size=self.config.chunk_size_bytes,
-                    )
-                    if result.skipped:
-                        logger.info(
-                            "[%s] %s already present and verified in %s (%d bytes, sha256=%s)",
-                            inst.name,
-                            source_file.name,
-                            inst.local_dir,
-                            result.size_bytes,
-                            result.sha256[:12],
-                        )
-                    else:
-                        logger.info(
-                            "[%s] Copied and verified %s -> %s (%d bytes, sha256=%s)",
-                            inst.name,
-                            result.source,
-                            result.destination,
-                            result.size_bytes,
-                            result.sha256[:12],
-                        )
-
-                    self.state.update(
-                        inst.name,
-                        info.raw_content,
-                        info.run_number,
-                        copied_file=result.destination,
-                    )
-                    self.enforce_instrument_quota(inst, protected_files={result.destination})
-                    return result
-                except (CopyVerificationError, OSError) as exc:
-                    last_error = exc
-                    logger.warning(
-                        "[%s] Attempt %d/%d failed copying %s: %s",
-                        inst.name,
-                        attempt,
-                        attempts,
-                        source_file,
-                        exc,
-                    )
 
             if attempt < attempts:
                 if self.stop_event.wait(self.config.copy_retry_delay_seconds):

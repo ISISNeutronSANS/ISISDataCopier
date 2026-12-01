@@ -28,7 +28,14 @@ log_level = "INFO"
 # value and wait for the next change. Set true to also copy the current run on startup.
 copy_on_startup = false
 
-# Retry settings in case lastrun.txt updates slightly before the .nxs file finishes flushing.
+# Recheck settings when lastrun.txt updates before the .nxs file appears on disk.
+file_check_attempts = 5
+file_check_interval_seconds = 5
+
+# Stability window (seconds) to confirm the source file is non-empty and no longer being written to.
+file_stability_seconds = 2
+
+# Retry settings if the file is still being written to or fails verification during copy.
 copy_retries = 3
 copy_retry_delay_seconds = 5
 

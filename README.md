@@ -7,6 +7,7 @@ A lightweight, zero-dependency Python 3.11+ `systemd` service for DGX Spark that
 - **Configurable polling**: Checks each enabled instrument's `lastrun.txt` every `30s` by default (`poll_interval_seconds`).
 - **Multi-instrument SANS support**: Pre-configured for all 3 existing ISIS SANS instruments (`LARMOR`, `SANS2D`, `ZOOM`); enable any combination via `enabled = true`.
 - **Flexible `lastrun.txt` parsing**: Handles plain run numbers (`00087654` or `87654`) as well as ISIS/IBEX multi-column formats (`LARMOR 00087654 0`) and maps them to `<INSTRUMENT>XXXXXXXX.nxs`.
+- **File existence & readiness checks**: Rechecks for missing `.nxs` files every `5s` for up to `5` attempts (`file_check_interval_seconds`, `file_check_attempts`), and verifies each file is non-empty and stable (no longer being written to) over `file_stability_seconds` before copying.
 - **Atomic copy & SHA-256 verification**: Streams each file to a temporary `.part` file, fsyncs to disk, verifies file size and SHA-256 checksum against the source, preserves modification time, and atomically renames into place.
 - **Per-instrument storage quota**: Periodically checks each instrument's local folder size (default `500 GB`, configurable globally and per instrument) and deletes the oldest files first (`st_mtime`) to stay under the limit.
 - **`systemd` integration from `/etc`**: Configured from `/etc/isis-data-copier/config.toml`, unit installed at `/etc/systemd/system/isis-data-copier.service`, auto-starts at boot, auto-restarts on crash, and supports live config reload via `systemctl reload`.
