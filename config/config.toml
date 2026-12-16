@@ -28,6 +28,9 @@ log_level = "INFO"
 # value and wait for the next change. Set true to also copy the current run on startup.
 copy_on_startup = false
 
+# Maximum number of missed runs to catch up when lastrun jumps ahead (default 50).
+max_catchup_runs = 50
+
 # Recheck settings when lastrun.txt updates before the .nxs file appears on disk.
 file_check_attempts = 5
 file_check_interval_seconds = 5

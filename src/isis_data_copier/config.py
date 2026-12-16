@@ -29,6 +29,8 @@ class InstrumentConfig:
     run_number_digits: int = 8
     file_extension: str = ".nxs"
     filename_prefix: str | None = None
+    max_catchup_runs: int = 50
+    start_run_number: int | None = None
 
     @property
     def effective_prefix(self) -> str:
@@ -46,6 +48,7 @@ class AppConfig:
     poll_interval_seconds: float = 30.0
     cleanup_interval_seconds: float = 300.0
     default_max_size_gb: float = 500.0
+    default_max_catchup_runs: int = 50
     state_file: Path = DEFAULT_STATE_PATH
     log_level: str = "INFO"
     copy_on_startup: bool = False
@@ -115,6 +118,10 @@ def load_config(config_path: Path | str) -> AppConfig:
     default_max_size_gb = _require_positive_number(
         service_raw.get("default_max_size_gb", 500.0),
         "service.default_max_size_gb",
+    )
+    default_max_catchup_runs = _require_positive_int(
+        service_raw.get("max_catchup_runs", 50),
+        "service.max_catchup_runs",
     )
     state_file = Path(
         _require_non_empty_str(
@@ -213,6 +220,17 @@ def load_config(config_path: Path | str) -> AppConfig:
             else None
         )
 
+        max_catchup_runs = _require_positive_int(
+            entry.get("max_catchup_runs", default_max_catchup_runs),
+            f"{prefix}.max_catchup_runs",
+        )
+        start_run_number_raw = entry.get("start_run_number")
+        start_run_number = (
+            _require_positive_int(start_run_number_raw, f"{prefix}.start_run_number")
+            if start_run_number_raw is not None
+            else None
+        )
+
         instruments.append(
             InstrumentConfig(
                 name=name,
@@ -224,6 +242,8 @@ def load_config(config_path: Path | str) -> AppConfig:
                 run_number_digits=run_number_digits,
                 file_extension=file_extension,
                 filename_prefix=filename_prefix,
+                max_catchup_runs=max_catchup_runs,
+                start_run_number=start_run_number,
             )
         )
 
@@ -231,6 +251,7 @@ def load_config(config_path: Path | str) -> AppConfig:
         poll_interval_seconds=poll_interval,
         cleanup_interval_seconds=cleanup_interval,
         default_max_size_gb=default_max_size_gb,
+        default_max_catchup_runs=default_max_catchup_runs,
         state_file=state_file,
         log_level=log_level,
         copy_on_startup=copy_on_startup,

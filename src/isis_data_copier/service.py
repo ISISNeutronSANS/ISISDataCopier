@@ -70,50 +70,16 @@ class ISISDataCopierService:
         except Exception as exc:
             logger.error("Failed to reload configuration from %s: %s", self.config_path, exc)
 
-    def poll_instrument(self, inst: InstrumentConfig) -> CopyResult | None:
-        """Check a single instrument's lastrun.txt and copy/verify data if changed."""
-        try:
-            info = read_lastrun_file(inst.lastrun_file)
-        except FileNotFoundError:
-            logger.warning("[%s] lastrun file not found: %s", inst.name, inst.lastrun_file)
-            return None
-        except OSError as exc:
-            logger.warning("[%s] Could not read lastrun file %s: %s", inst.name, inst.lastrun_file, exc)
-            return None
-
-        if info is None:
-            logger.warning("[%s] lastrun file %s is empty or unparseable", inst.name, inst.lastrun_file)
-            return None
-
-        prev = self.state.get(inst.name)
-        if prev is None and not self.config.copy_on_startup:
-            self.state.update(inst.name, info.raw_content, info.run_number)
-            logger.info(
-                "[%s] Recorded initial baseline lastrun=%s (waiting for next change)",
-                inst.name,
-                info.run_number,
-            )
-            return None
-
-        if (
-            prev is not None
-            and prev.last_raw_content == info.raw_content
-            and prev.last_run_number == info.run_number
-        ):
-            logger.debug("[%s] No change in lastrun (%s)", inst.name, info.run_number)
-            return None
-
-        prev_label = prev.last_run_number if prev is not None else "<startup>"
-        logger.info(
-            "[%s] Detected lastrun change: %s -> %s",
-            inst.name,
-            prev_label,
-            info.run_number,
-        )
-
+    def _copy_single_run(
+        self,
+        inst: InstrumentConfig,
+        run_number_str: str,
+        raw_content: str,
+    ) -> CopyResult | None:
+        """Find, verify, copy, and persist state for a single run."""
         candidates = candidate_filenames(
             prefix=inst.effective_prefix,
-            run_number=info.run_number,
+            run_number=run_number_str,
             digits=inst.run_number_digits,
             extension=inst.file_extension,
         )
@@ -121,20 +87,22 @@ class ISISDataCopierService:
         def _log_missing(attempt: int, max_attempts: int) -> None:
             if attempt < max_attempts:
                 logger.warning(
-                    "[%s] File check %d/%d: data file not found in %s (tried: %s); rechecking in %.1fs",
+                    "[%s] File check %d/%d: data file for run %s not found in %s (tried: %s); rechecking in %.1fs",
                     inst.name,
                     attempt,
                     max_attempts,
+                    run_number_str,
                     inst.archive_dir,
                     ", ".join(candidates),
                     self.config.file_check_interval_seconds,
                 )
             else:
                 logger.error(
-                    "[%s] File check %d/%d: data file not found in %s (tried: %s); giving up for this poll",
+                    "[%s] File check %d/%d: data file for run %s not found in %s (tried: %s); giving up for this poll",
                     inst.name,
                     attempt,
                     max_attempts,
+                    run_number_str,
                     inst.archive_dir,
                     ", ".join(candidates),
                 )
@@ -189,8 +157,8 @@ class ISISDataCopierService:
 
                 self.state.update(
                     inst.name,
-                    info.raw_content,
-                    info.run_number,
+                    raw_content,
+                    run_number_str,
                     copied_file=result.destination,
                 )
                 self.enforce_instrument_quota(inst, protected_files={result.destination})
@@ -214,11 +182,133 @@ class ISISDataCopierService:
             logger.error(
                 "[%s] Failed to copy/verify run %s after %d attempts: %s",
                 inst.name,
-                info.run_number,
+                run_number_str,
                 attempts,
                 last_error,
             )
         return None
+
+    def poll_instrument(self, inst: InstrumentConfig) -> CopyResult | None:
+        """Check a single instrument's lastrun.txt and copy/verify data if changed."""
+        try:
+            info = read_lastrun_file(inst.lastrun_file)
+        except FileNotFoundError:
+            logger.warning("[%s] lastrun file not found: %s", inst.name, inst.lastrun_file)
+            return None
+        except OSError as exc:
+            logger.warning("[%s] Could not read lastrun file %s: %s", inst.name, inst.lastrun_file, exc)
+            return None
+
+        if info is None:
+            logger.warning("[%s] lastrun file %s is empty or unparseable", inst.name, inst.lastrun_file)
+            return None
+
+        prev = self.state.get(inst.name)
+
+        def _try_int(s: str) -> int | None:
+            try:
+                return int(s)
+            except (ValueError, TypeError):
+                return None
+
+        curr_int = _try_int(info.run_number)
+
+        # Startup handling when no saved state exists
+        if prev is None:
+            if inst.start_run_number is not None and curr_int is not None:
+                start_num = max(inst.start_run_number, curr_int - inst.max_catchup_runs + 1)
+                runs_to_copy = [
+                    f"{r:0{inst.run_number_digits}d}"
+                    for r in range(start_num, curr_int + 1)
+                ]
+                logger.info(
+                    "[%s] Initializing with start_run_number=%d; catching up %d run(s) from %d to %d",
+                    inst.name,
+                    inst.start_run_number,
+                    len(runs_to_copy),
+                    start_num,
+                    curr_int,
+                )
+            elif not self.config.copy_on_startup:
+                self.state.update(inst.name, info.raw_content, info.run_number)
+                logger.info(
+                    "[%s] Recorded initial baseline lastrun=%s (waiting for next change)",
+                    inst.name,
+                    info.run_number,
+                )
+                return None
+            else:
+                runs_to_copy = [info.run_number]
+        else:
+            if (
+                prev.last_raw_content == info.raw_content
+                and prev.last_run_number == info.run_number
+            ):
+                logger.debug("[%s] No change in lastrun (%s)", inst.name, info.run_number)
+                return None
+
+            prev_int = _try_int(prev.last_run_number)
+            if prev_int is not None and curr_int is not None:
+                if curr_int > prev_int:
+                    gap = curr_int - prev_int
+                    start_num = max(prev_int + 1, curr_int - inst.max_catchup_runs + 1)
+                    if start_num > prev_int + 1:
+                        logger.warning(
+                            "[%s] Run jump of %d run(s) exceeds max_catchup_runs (%d); catching up from %d to %d",
+                            inst.name,
+                            gap,
+                            inst.max_catchup_runs,
+                            start_num,
+                            curr_int,
+                        )
+                    elif gap > 1:
+                        logger.info(
+                            "[%s] Catching up %d missed run(s) from %d to %d",
+                            inst.name,
+                            gap,
+                            start_num,
+                            curr_int,
+                        )
+                    else:
+                        logger.info(
+                            "[%s] Detected lastrun change: %s -> %s",
+                            inst.name,
+                            prev.last_run_number,
+                            info.run_number,
+                        )
+                    runs_to_copy = [
+                        f"{r:0{inst.run_number_digits}d}"
+                        for r in range(start_num, curr_int + 1)
+                    ]
+                elif curr_int < prev_int:
+                    logger.warning(
+                        "[%s] Run number decreased: %s -> %s; processing latest run",
+                        inst.name,
+                        prev.last_run_number,
+                        info.run_number,
+                    )
+                    runs_to_copy = [info.run_number]
+                else:
+                    runs_to_copy = [info.run_number]
+            else:
+                logger.info(
+                    "[%s] Detected lastrun change: %s -> %s",
+                    inst.name,
+                    prev.last_run_number,
+                    info.run_number,
+                )
+                runs_to_copy = [info.run_number]
+
+        last_result: CopyResult | None = None
+        for run_str in runs_to_copy:
+            if self.stop_event.is_set():
+                break
+            raw = info.raw_content if run_str == info.run_number else run_str
+            res = self._copy_single_run(inst, run_str, raw)
+            if res is not None:
+                last_result = res
+
+        return last_result
 
     def enforce_instrument_quota(
         self,
