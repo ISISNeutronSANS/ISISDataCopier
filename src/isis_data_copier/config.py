@@ -198,6 +198,27 @@ def load_config(config_path: Path | str) -> AppConfig:
             _require_non_empty_str(entry.get("local_dir"), f"{prefix}.local_dir")
         )
 
+        resolved_local = local_dir.resolve()
+        resolved_archive = archive_dir.resolve()
+        if resolved_local == resolved_archive or resolved_local.is_relative_to(resolved_archive):
+            raise ConfigError(
+                f"{prefix}.local_dir ({local_dir}) cannot be identical to or inside archive_dir ({archive_dir})"
+            )
+        if resolved_archive.is_relative_to(resolved_local):
+            raise ConfigError(
+                f"{prefix}.archive_dir ({archive_dir}) cannot be inside local_dir ({local_dir})"
+            )
+
+        system_roots = {Path("/").resolve()}
+        for root_name in ("etc", "var", "home", "root", "usr", "bin"):
+            p = Path(f"/{root_name}")
+            if p.exists():
+                system_roots.add(p.resolve())
+        if resolved_local in system_roots:
+            raise ConfigError(
+                f"{prefix}.local_dir ({local_dir}) cannot be a critical system root directory"
+            )
+
         max_size_gb = _require_positive_number(
             entry.get("max_size_gb", default_max_size_gb),
             f"{prefix}.max_size_gb",

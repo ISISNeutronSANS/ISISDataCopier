@@ -83,13 +83,26 @@ def candidate_filenames(
     unpadded run numbers without duplicates.
     """
     ext = extension if extension.startswith(".") else f".{extension}"
-    run_int = int(run_number)
+    candidates: list[str] = []
 
-    candidates = [
-        f"{prefix}{run_int:0{digits}d}{ext}",
-        f"{prefix}{run_number}{ext}",
-        f"{prefix}{run_int}{ext}",
-    ]
+    try:
+        run_int = int(run_number)
+        candidates.extend([
+            f"{prefix}{run_int:0{digits}d}{ext}",
+            f"{prefix}{run_number}{ext}",
+            f"{prefix}{run_int}{ext}",
+        ])
+        lower_prefix = prefix.lower()
+        if lower_prefix != prefix:
+            candidates.extend([
+                f"{lower_prefix}{run_int:0{digits}d}{ext}",
+                f"{lower_prefix}{run_number}{ext}",
+                f"{lower_prefix}{run_int}{ext}",
+            ])
+    except (ValueError, TypeError):
+        candidates.append(f"{prefix}{run_number}{ext}")
+        if prefix.lower() != prefix:
+            candidates.append(f"{prefix.lower()}{run_number}{ext}")
 
     unique: list[str] = []
     for name in candidates:

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -102,6 +103,38 @@ class TestConfig(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(cfg_path)
 
+    def test_overlapping_local_and_archive_dirs_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "bad.toml"
+            # Identical paths
+            cfg_path.write_text(
+                f"""
+                [[instruments]]
+                name = "LARMOR"
+                lastrun_file = "{(root / 'lastrun.txt').as_posix()}"
+                archive_dir = "{(root / 'data').as_posix()}"
+                local_dir = "{(root / 'data').as_posix()}"
+                """,
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
+            # Subdirectory path
+            cfg_path.write_text(
+                f"""
+                [[instruments]]
+                name = "LARMOR"
+                lastrun_file = "{(root / 'lastrun.txt').as_posix()}"
+                archive_dir = "{(root / 'data').as_posix()}"
+                local_dir = "{(root / 'data' / 'sub').as_posix()}"
+                """,
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(cfg_path)
+
 
 class TestLastRunParsing(unittest.TestCase):
     def test_plain_zero_padded_number(self) -> None:
@@ -134,11 +167,21 @@ class TestLastRunParsing(unittest.TestCase):
     def test_candidate_filenames(self) -> None:
         self.assertEqual(
             candidate_filenames("LARMOR", "87654", digits=8, extension=".nxs"),
-            ["LARMOR00087654.nxs", "LARMOR87654.nxs"],
+            [
+                "LARMOR00087654.nxs",
+                "LARMOR87654.nxs",
+                "larmor00087654.nxs",
+                "larmor87654.nxs",
+            ],
         )
         self.assertEqual(
             candidate_filenames("SANS2D", "00087654", digits=8, extension=".nxs"),
-            ["SANS2D00087654.nxs", "SANS2D87654.nxs"],
+            [
+                "SANS2D00087654.nxs",
+                "SANS2D87654.nxs",
+                "sans2d00087654.nxs",
+                "sans2d87654.nxs",
+            ],
         )
 
 
@@ -305,6 +348,74 @@ class TestQuota(unittest.TestCase):
             self.assertEqual(result.deleted_files, (f_old,))
             self.assertFalse(f_old.exists())
             self.assertTrue(f_new.exists())
+
+    def test_quota_preserves_non_dataset_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "LARMOR"
+            local_dir.mkdir()
+
+            nxs_old = local_dir / "LARMOR00000001.nxs"
+            nxs_new = local_dir / "LARMOR00000002.nxs"
+            script_file = local_dir / "run_reduction.py"
+            notes_file = local_dir / "README.txt"
+
+            nxs_old.write_bytes(b"x" * 1500)
+            nxs_new.write_bytes(b"y" * 1500)
+            script_file.write_bytes(b"# python reduction script\n" * 50)
+            notes_file.write_bytes(b"important beamline notes\n" * 50)
+
+            os.utime(nxs_old, (1000, 1000))
+            os.utime(script_file, (1000, 1000))  # Oldest file, but non-dataset!
+            os.utime(nxs_new, (2000, 2000))
+
+            # Limit is 2000 bytes. With allowed_extensions=(".nxs",), script_file is preserved!
+            result = enforce_quota(
+                local_dir,
+                max_bytes=2000,
+                allowed_extensions=(".nxs",),
+            )
+
+            self.assertIn(nxs_old, result.deleted_files)
+            self.assertNotIn(script_file, result.deleted_files)
+            self.assertTrue(script_file.exists())
+            self.assertTrue(notes_file.exists())
+
+    def test_quota_cleans_stale_orphaned_part_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "LARMOR"
+            local_dir.mkdir()
+
+            stale_part = local_dir / ".LARMOR00000001.nxs.part.9999.12345"
+            active_part = local_dir / ".LARMOR00000002.nxs.part.9999.67890"
+
+            stale_part.write_bytes(b"half-copied-abandoned")
+            active_part.write_bytes(b"half-copied-in-progress")
+
+            old_time = time.time() - 7200  # 2 hours old
+            os.utime(stale_part, (old_time, old_time))
+
+            enforce_quota(
+                local_dir,
+                max_bytes=1000000,
+                stale_part_max_age_seconds=3600.0,
+            )
+
+            self.assertFalse(stale_part.exists())
+            self.assertTrue(active_part.exists())
+
+    def test_quota_cleans_empty_subdirectories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "LARMOR"
+            subdir = local_dir / "cycle_26_4"
+            subdir.mkdir(parents=True)
+
+            f = subdir / "LARMOR00000001.nxs"
+            f.write_bytes(b"x" * 2000)
+            os.utime(f, (1000, 1000))
+
+            enforce_quota(local_dir, max_bytes=500)
+            self.assertFalse(f.exists())
+            self.assertFalse(subdir.exists())
 
 
 class TestServiceEndToEnd(unittest.TestCase):
