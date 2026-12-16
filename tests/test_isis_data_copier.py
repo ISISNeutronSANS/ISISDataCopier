@@ -385,14 +385,14 @@ class TestServiceEndToEnd(unittest.TestCase):
             os.utime(larmor_nxs, (2000, 2000))
             instruments["LARMOR"][0].write_text("00000101\n", encoding="utf-8")
 
-            sans2d_nxs = instruments["SANS2D"][1] / "SANS2D00000102.nxs"
+            sans2d_nxs = instruments["SANS2D"][1] / "SANS2D00000101.nxs"
             sans2d_nxs.write_bytes(b"s" * 900)
-            instruments["SANS2D"][0].write_text("SANS2D 102 0\n", encoding="utf-8")
+            instruments["SANS2D"][0].write_text("SANS2D 101 0\n", encoding="utf-8")
 
             svc.run_once(check_quotas=True)
 
             copied_larmor = instruments["LARMOR"][2] / "LARMOR00000101.nxs"
-            copied_sans2d = instruments["SANS2D"][2] / "SANS2D00000102.nxs"
+            copied_sans2d = instruments["SANS2D"][2] / "SANS2D00000101.nxs"
 
             self.assertTrue(copied_larmor.is_file())
             self.assertEqual(sha256_file(copied_larmor), sha256_file(larmor_nxs))
@@ -475,6 +475,154 @@ class TestServiceEndToEnd(unittest.TestCase):
             # 2 missing-file waits (5s, 5s), empty-file retry wait (5s),
             # stability wait (2s), active-write retry wait (5s), final stability wait (2s)
             self.assertEqual(waits, [5.0, 5.0, 5.0, 2.0, 5.0, 2.0])
+
+    def test_catchup_missed_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lastrun = root / "lastrun.txt"
+            archive = root / "archive"
+            local = root / "local"
+            state_file = root / "state.json"
+            archive.mkdir()
+            local.mkdir()
+            lastrun.write_text("00000100\n", encoding="utf-8")
+
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+                [service]
+                state_file = "{state_file.as_posix()}"
+                copy_on_startup = false
+                file_stability_seconds = 0.01
+                copy_retries = 0
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{lastrun.as_posix()}"
+                archive_dir = "{archive.as_posix()}"
+                local_dir = "{local.as_posix()}"
+                max_catchup_runs = 50
+                """,
+                encoding="utf-8",
+            )
+
+            cfg = load_config(cfg_path)
+            svc = ISISDataCopierService(cfg, config_path=cfg_path)
+            svc.run_once(check_quotas=False)
+
+            # Pre-seed archive files for runs 101, 102, 103
+            for r in (101, 102, 103):
+                f = archive / f"LARMOR00000{r}.nxs"
+                f.write_bytes(f"run-{r}-data".encode())
+
+            # Advance lastrun directly to 103 (skipping past 101 and 102)
+            lastrun.write_text("00000103\n", encoding="utf-8")
+            svc.run_once(check_quotas=False)
+
+            # Assert all three files were caught up and copied
+            for r in (101, 102, 103):
+                dest = local / f"LARMOR00000{r}.nxs"
+                self.assertTrue(dest.is_file(), f"Run {r} was not caught up")
+                self.assertEqual(dest.read_bytes(), f"run-{r}-data".encode())
+
+            saved = svc.state.get("LARMOR")
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertEqual(saved.last_run_number, "00000103")
+
+    def test_catchup_respects_max_catchup_runs_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lastrun = root / "lastrun.txt"
+            archive = root / "archive"
+            local = root / "local"
+            state_file = root / "state.json"
+            archive.mkdir()
+            local.mkdir()
+            lastrun.write_text("00000100\n", encoding="utf-8")
+
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+                [service]
+                state_file = "{state_file.as_posix()}"
+                copy_on_startup = false
+                file_stability_seconds = 0.01
+                copy_retries = 0
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{lastrun.as_posix()}"
+                archive_dir = "{archive.as_posix()}"
+                local_dir = "{local.as_posix()}"
+                max_catchup_runs = 2
+                """,
+                encoding="utf-8",
+            )
+
+            cfg = load_config(cfg_path)
+            svc = ISISDataCopierService(cfg, config_path=cfg_path)
+            svc.run_once(check_quotas=False)
+
+            # Pre-seed archive files for runs 101, 102, 103, 104, 105
+            for r in range(101, 106):
+                f = archive / f"LARMOR00000{r}.nxs"
+                f.write_bytes(f"run-{r}-data".encode())
+
+            # Advance lastrun to 105 (gap of 5, max_catchup_runs is 2 -> copies 104, 105)
+            lastrun.write_text("00000105\n", encoding="utf-8")
+            svc.run_once(check_quotas=False)
+
+            self.assertFalse((local / "LARMOR00000101.nxs").exists())
+            self.assertFalse((local / "LARMOR00000102.nxs").exists())
+            self.assertFalse((local / "LARMOR00000103.nxs").exists())
+            self.assertTrue((local / "LARMOR00000104.nxs").exists())
+            self.assertTrue((local / "LARMOR00000105.nxs").exists())
+
+    def test_catchup_with_start_run_number_on_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lastrun = root / "lastrun.txt"
+            archive = root / "archive"
+            local = root / "local"
+            state_file = root / "state.json"
+            archive.mkdir()
+            local.mkdir()
+            lastrun.write_text("00000103\n", encoding="utf-8")
+
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+                [service]
+                state_file = "{state_file.as_posix()}"
+                copy_on_startup = false
+                file_stability_seconds = 0.01
+                copy_retries = 0
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{lastrun.as_posix()}"
+                archive_dir = "{archive.as_posix()}"
+                local_dir = "{local.as_posix()}"
+                start_run_number = 101
+                """,
+                encoding="utf-8",
+            )
+
+            for r in (101, 102, 103):
+                f = archive / f"LARMOR00000{r}.nxs"
+                f.write_bytes(f"run-{r}-data".encode())
+
+            cfg = load_config(cfg_path)
+            svc = ISISDataCopierService(cfg, config_path=cfg_path)
+            svc.run_once(check_quotas=False)
+
+            self.assertTrue((local / "LARMOR00000101.nxs").exists())
+            self.assertTrue((local / "LARMOR00000102.nxs").exists())
+            self.assertTrue((local / "LARMOR00000103.nxs").exists())
 
 
 if __name__ == "__main__":
