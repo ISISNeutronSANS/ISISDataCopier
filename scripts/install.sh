@@ -41,11 +41,17 @@ echo "Checking Python 3.11+..."
 PYTHON_BIN="$(command -v python3)"
 "${PYTHON_BIN}" -c 'import sys; assert sys.version_info >= (3, 11), f"Python 3.11+ required, found {sys.version}"'
 
+echo "Setting up service user 'isis-copier'..."
+if ! id -u isis-copier &>/dev/null; then
+    useradd -r -s /bin/false -d "${INSTALL_DIR}" -c "ISIS Data Copier Service User" isis-copier
+fi
+
 echo "Installing application files to ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}/src"
 rm -rf "${INSTALL_DIR}/src/isis_data_copier"
 cp -r "${REPO_ROOT}/src/isis_data_copier" "${INSTALL_DIR}/src/"
 cp "${REPO_ROOT}/README.md" "${INSTALL_DIR}/README.md"
+chown -R isis-copier:isis-copier "${INSTALL_DIR}"
 
 echo "Installing launcher script to ${BIN_PATH}..."
 cat > "${BIN_PATH}" <<EOF
@@ -58,6 +64,10 @@ chmod 0755 "${BIN_PATH}"
 
 echo "Configuring ${ETC_DIR}..."
 mkdir -p "${ETC_DIR}" "${STATE_DIR}"
+chown -R isis-copier:isis-copier "${STATE_DIR}"
+if [[ -d "/LocalData" ]]; then
+    chown -R isis-copier:isis-copier "/LocalData" 2>/dev/null || true
+fi
 if [[ ! -f "${CONFIG_DEST}" || "${FORCE_CONFIG}" -eq 1 ]]; then
     cp "${REPO_ROOT}/config/config.toml" "${CONFIG_DEST}"
     chmod 0644 "${CONFIG_DEST}"
