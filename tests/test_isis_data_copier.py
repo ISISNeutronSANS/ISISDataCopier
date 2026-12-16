@@ -735,6 +735,111 @@ class TestServiceEndToEnd(unittest.TestCase):
             self.assertTrue((local / "LARMOR00000102.nxs").exists())
             self.assertTrue((local / "LARMOR00000103.nxs").exists())
 
+    def test_concurrent_polling_multiple_instruments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            l_lastrun = root / "l_lastrun.txt"
+            l_archive = root / "l_archive"
+            l_local = root / "l_local"
+            s_lastrun = root / "s_lastrun.txt"
+            s_archive = root / "s_archive"
+            s_local = root / "s_local"
+            state_file = root / "state.json"
+
+            l_archive.mkdir()
+            l_local.mkdir()
+            s_archive.mkdir()
+            s_local.mkdir()
+
+            l_lastrun.write_text("00000101\n", encoding="utf-8")
+            s_lastrun.write_text("00000201\n", encoding="utf-8")
+
+            (l_archive / "LARMOR00000101.nxs").write_bytes(b"larmor-data")
+            (s_archive / "SANS2D00000201.nxs").write_bytes(b"sans2d-data")
+
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+                [service]
+                state_file = "{state_file.as_posix()}"
+                copy_on_startup = true
+                file_stability_seconds = 0.01
+                copy_retries = 0
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{l_lastrun.as_posix()}"
+                archive_dir = "{l_archive.as_posix()}"
+                local_dir = "{l_local.as_posix()}"
+
+                [[instruments]]
+                name = "SANS2D"
+                enabled = true
+                lastrun_file = "{s_lastrun.as_posix()}"
+                archive_dir = "{s_archive.as_posix()}"
+                local_dir = "{s_local.as_posix()}"
+                """,
+                encoding="utf-8",
+            )
+
+            cfg = load_config(cfg_path)
+            svc = ISISDataCopierService(cfg, config_path=cfg_path)
+            svc.run_once(check_quotas=False)
+
+            self.assertTrue((l_local / "LARMOR00000101.nxs").is_file())
+            self.assertTrue((s_local / "SANS2D00000201.nxs").is_file())
+
+    def test_request_reload_wakes_sleep_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+                [service]
+                poll_interval_seconds = 60
+                state_file = "{(root / 'state.json').as_posix()}"
+                log_level = "INFO"
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{(root / 'lastrun.txt').as_posix()}"
+                archive_dir = "{(root / 'archive').as_posix()}"
+                local_dir = "{(root / 'local').as_posix()}"
+                """,
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            svc = ISISDataCopierService(cfg, config_path=cfg_path)
+
+            self.assertFalse(svc._wake_event.is_set())
+            svc.request_reload()
+            self.assertTrue(svc._wake_event.is_set())
+            self.assertTrue(svc._reload_requested.is_set())
+
+            # Now update config and verify reload executes
+            cfg_path.write_text(
+                f"""
+                [service]
+                poll_interval_seconds = 10
+                state_file = "{(root / 'state.json').as_posix()}"
+                log_level = "DEBUG"
+
+                [[instruments]]
+                name = "LARMOR"
+                enabled = true
+                lastrun_file = "{(root / 'lastrun.txt').as_posix()}"
+                archive_dir = "{(root / 'archive').as_posix()}"
+                local_dir = "{(root / 'local').as_posix()}"
+                """,
+                encoding="utf-8",
+            )
+            svc._maybe_reload_config()
+            self.assertEqual(svc.config.poll_interval_seconds, 10.0)
+            self.assertEqual(svc.config.log_level, "DEBUG")
+            self.assertFalse(svc._reload_requested.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

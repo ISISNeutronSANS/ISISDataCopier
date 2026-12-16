@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 from pathlib import Path
 import signal
@@ -37,15 +38,18 @@ class ISISDataCopierService:
         self.config_path = config_path
         self.stop_event = stop_event or threading.Event()
         self._reload_requested = threading.Event()
+        self._wake_event = threading.Event()
         self.state = StateStore(config.state_file)
         self.state.load()
         self._last_cleanup_time = 0.0
 
     def request_stop(self) -> None:
         self.stop_event.set()
+        self._wake_event.set()
 
     def request_reload(self) -> None:
         self._reload_requested.set()
+        self._wake_event.set()
 
     def _maybe_reload_config(self) -> None:
         if not self._reload_requested.is_set():
@@ -358,10 +362,24 @@ class ISISDataCopierService:
     def run_once(self, check_quotas: bool = True) -> None:
         """Execute a single poll cycle across all enabled instruments."""
         self._maybe_reload_config()
-        for inst in self.config.enabled_instruments:
-            if self.stop_event.is_set():
-                break
-            self.poll_instrument(inst)
+        enabled = self.config.enabled_instruments
+        if not enabled or self.stop_event.is_set():
+            return
+
+        if len(enabled) == 1:
+            self.poll_instrument(enabled[0])
+        else:
+            with ThreadPoolExecutor(max_workers=len(enabled)) as executor:
+                futures = {
+                    executor.submit(self.poll_instrument, inst): inst
+                    for inst in enabled
+                }
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        inst = futures[future]
+                        logger.error("[%s] Unexpected error during polling: %s", inst.name, exc)
 
         if check_quotas and not self.stop_event.is_set():
             now = time.monotonic()
@@ -401,7 +419,8 @@ class ISISDataCopierService:
             self.run_once(check_quotas=True)
             elapsed = time.monotonic() - cycle_start
             sleep_for = max(0.0, self.config.poll_interval_seconds - elapsed)
-            if sleep_for > 0:
-                self.stop_event.wait(sleep_for)
+            if sleep_for > 0 and not self.stop_event.is_set():
+                self._wake_event.wait(sleep_for)
+                self._wake_event.clear()
 
         logger.info("ISIS Data Copier service stopped.")
