@@ -139,6 +139,7 @@ class ISISDataCopierService:
                     source=source_file,
                     dest_dir=inst.local_dir,
                     chunk_size=self.config.chunk_size_bytes,
+                    verify_nexus=inst.verify_nexus_integrity,
                 )
                 if result.skipped:
                     logger.info(
@@ -325,6 +326,7 @@ class ISISDataCopierService:
             max_bytes=inst.max_size_bytes,
             protected_files=protected_files,
             allowed_extensions=(inst.file_extension,),
+            min_retention_seconds=inst.min_retention_seconds,
         )
         if result.deleted_files:
             freed_bytes = result.initial_bytes - result.final_bytes

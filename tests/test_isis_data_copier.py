@@ -13,10 +13,12 @@ from unittest.mock import patch
 from isis_data_copier.cli import main as cli_main
 from isis_data_copier.config import BYTES_PER_GB, ConfigError, load_config
 from isis_data_copier.copier import (
+    HDF5_MAGIC_BYTES,
     CopyVerificationError,
     SourceFileNotReadyError,
     check_file_ready,
     copy_and_verify,
+    is_valid_hdf5_file,
     sha256_file,
     wait_for_data_file,
 )
@@ -261,6 +263,39 @@ class TestCopier(unittest.TestCase):
             src.write_bytes(b"complete-nexus-data")
             self.assertTrue(check_file_ready(src, stability_seconds=0.02))
 
+    def test_is_valid_hdf5_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_file = Path(tmp) / "bad.nxs"
+            bad_file.write_bytes(b"not-an-hdf5-file")
+            self.assertFalse(is_valid_hdf5_file(bad_file))
+
+            # Test real HDF5 file creation
+            good_file = Path(tmp) / "good.nxs"
+            try:
+                import h5py
+                with h5py.File(good_file, "w") as f:
+                    entry = f.create_group("entry")
+                    entry.attrs["NX_class"] = "NXentry"
+                self.assertTrue(is_valid_hdf5_file(good_file))
+            except ImportError:
+                good_file.write_bytes(HDF5_MAGIC_BYTES + b"\x00" * 100)
+                self.assertTrue(is_valid_hdf5_file(good_file))
+
+    def test_copy_and_verify_with_nexus_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_src = root / "LARMOR00012345.nxs"
+            bad_src.write_bytes(b"corrupt-data-not-hdf5")
+            dest_dir = root / "dest"
+
+            # Fails when verify_nexus=True
+            with self.assertRaises(CopyVerificationError):
+                copy_and_verify(bad_src, dest_dir, verify_nexus=True)
+
+            # Succeeds when verify_nexus=False (default behavior)
+            result = copy_and_verify(bad_src, dest_dir, verify_nexus=False)
+            self.assertTrue(result.destination.is_file())
+
     def test_wait_for_data_file_rechecks_5_times_every_5s(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             archive_dir = Path(tmp)
@@ -416,6 +451,33 @@ class TestQuota(unittest.TestCase):
             enforce_quota(local_dir, max_bytes=500)
             self.assertFalse(f.exists())
             self.assertFalse(subdir.exists())
+
+    def test_quota_respects_min_retention_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp) / "LARMOR"
+            local_dir.mkdir()
+
+            f_ancient = local_dir / "LARMOR00000001.nxs"
+            f_recent = local_dir / "LARMOR00000002.nxs"
+
+            f_ancient.write_bytes(b"a" * 1500)
+            f_recent.write_bytes(b"b" * 1500)
+
+            now = time.time()
+            os.utime(f_ancient, (now - 10000, now - 10000))  # 10,000s old
+            os.utime(f_recent, (now - 100, now - 100))        # 100s old
+
+            # Limit is 1000 bytes. With min_retention_seconds=3600 (1 hour),
+            # f_recent is protected even though total bytes (3000) > max_bytes (1000)
+            result = enforce_quota(
+                local_dir,
+                max_bytes=1000,
+                min_retention_seconds=3600.0,
+            )
+
+            self.assertEqual(result.deleted_files, (f_ancient,))
+            self.assertFalse(f_ancient.exists())
+            self.assertTrue(f_recent.exists())
 
 
 class TestServiceEndToEnd(unittest.TestCase):

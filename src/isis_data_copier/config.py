@@ -31,6 +31,8 @@ class InstrumentConfig:
     filename_prefix: str | None = None
     max_catchup_runs: int = 50
     start_run_number: int | None = None
+    verify_nexus_integrity: bool = False
+    min_retention_hours: float = 0.0
 
     @property
     def effective_prefix(self) -> str:
@@ -39,6 +41,10 @@ class InstrumentConfig:
     @property
     def max_size_bytes(self) -> int:
         return int(self.max_size_gb * BYTES_PER_GB)
+
+    @property
+    def min_retention_seconds(self) -> float:
+        return self.min_retention_hours * 3600.0
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,8 @@ class AppConfig:
     cleanup_interval_seconds: float = 300.0
     default_max_size_gb: float = 500.0
     default_max_catchup_runs: int = 50
+    default_verify_nexus_integrity: bool = False
+    default_min_retention_hours: float = 0.0
     state_file: Path = DEFAULT_STATE_PATH
     log_level: str = "INFO"
     copy_on_startup: bool = False
@@ -68,6 +76,12 @@ class AppConfig:
 def _require_positive_number(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise ConfigError(f"'{field_name}' must be a positive number, got {value!r}")
+    return float(value)
+
+
+def _require_non_negative_number(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ConfigError(f"'{field_name}' must be a non-negative number, got {value!r}")
     return float(value)
 
 
@@ -122,6 +136,13 @@ def load_config(config_path: Path | str) -> AppConfig:
     default_max_catchup_runs = _require_positive_int(
         service_raw.get("max_catchup_runs", 50),
         "service.max_catchup_runs",
+    )
+    default_verify_nexus = service_raw.get("verify_nexus_integrity", False)
+    if not isinstance(default_verify_nexus, bool):
+        raise ConfigError("service.verify_nexus_integrity must be a boolean")
+    default_min_retention_hours = _require_non_negative_number(
+        service_raw.get("min_retention_hours", 0.0),
+        "service.min_retention_hours",
     )
     state_file = Path(
         _require_non_empty_str(
@@ -252,6 +273,15 @@ def load_config(config_path: Path | str) -> AppConfig:
             else None
         )
 
+        verify_nexus = entry.get("verify_nexus_integrity", default_verify_nexus)
+        if not isinstance(verify_nexus, bool):
+            raise ConfigError(f"{prefix}.verify_nexus_integrity must be a boolean")
+
+        min_retention_hours = _require_non_negative_number(
+            entry.get("min_retention_hours", default_min_retention_hours),
+            f"{prefix}.min_retention_hours",
+        )
+
         instruments.append(
             InstrumentConfig(
                 name=name,
@@ -265,6 +295,8 @@ def load_config(config_path: Path | str) -> AppConfig:
                 filename_prefix=filename_prefix,
                 max_catchup_runs=max_catchup_runs,
                 start_run_number=start_run_number,
+                verify_nexus_integrity=verify_nexus,
+                min_retention_hours=min_retention_hours,
             )
         )
 
@@ -273,6 +305,8 @@ def load_config(config_path: Path | str) -> AppConfig:
         cleanup_interval_seconds=cleanup_interval,
         default_max_size_gb=default_max_size_gb,
         default_max_catchup_runs=default_max_catchup_runs,
+        default_verify_nexus_integrity=default_verify_nexus,
+        default_min_retention_hours=default_min_retention_hours,
         state_file=state_file,
         log_level=log_level,
         copy_on_startup=copy_on_startup,
