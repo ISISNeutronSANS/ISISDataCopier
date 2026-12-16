@@ -333,7 +333,7 @@ class TestServiceEndToEnd(unittest.TestCase):
                 [service]
                 poll_interval_seconds = 1
                 cleanup_interval_seconds = 1
-                state_file = "{state_file}"
+                state_file = "{state_file.as_posix()}"
                 copy_on_startup = false
                 file_check_attempts = 5
                 file_check_interval_seconds = 5
@@ -343,25 +343,25 @@ class TestServiceEndToEnd(unittest.TestCase):
                 [[instruments]]
                 name = "LARMOR"
                 enabled = true
-                lastrun_file = "{instruments['LARMOR'][0]}"
-                archive_dir = "{instruments['LARMOR'][1]}"
-                local_dir = "{instruments['LARMOR'][2]}"
+                lastrun_file = "{instruments['LARMOR'][0].as_posix()}"
+                archive_dir = "{instruments['LARMOR'][1].as_posix()}"
+                local_dir = "{instruments['LARMOR'][2].as_posix()}"
                 max_size_gb = {tiny_gb}
 
                 [[instruments]]
                 name = "SANS2D"
                 enabled = true
-                lastrun_file = "{instruments['SANS2D'][0]}"
-                archive_dir = "{instruments['SANS2D'][1]}"
-                local_dir = "{instruments['SANS2D'][2]}"
+                lastrun_file = "{instruments['SANS2D'][0].as_posix()}"
+                archive_dir = "{instruments['SANS2D'][1].as_posix()}"
+                local_dir = "{instruments['SANS2D'][2].as_posix()}"
                 max_size_gb = {tiny_gb}
 
                 [[instruments]]
                 name = "ZOOM"
                 enabled = true
-                lastrun_file = "{instruments['ZOOM'][0]}"
-                archive_dir = "{instruments['ZOOM'][1]}"
-                local_dir = "{instruments['ZOOM'][2]}"
+                lastrun_file = "{instruments['ZOOM'][0].as_posix()}"
+                archive_dir = "{instruments['ZOOM'][1].as_posix()}"
+                local_dir = "{instruments['ZOOM'][2].as_posix()}"
                 max_size_gb = {tiny_gb}
                 """,
                 encoding="utf-8",
@@ -421,7 +421,7 @@ class TestServiceEndToEnd(unittest.TestCase):
             cfg_path.write_text(
                 f"""
                 [service]
-                state_file = "{state_file}"
+                state_file = "{state_file.as_posix()}"
                 copy_on_startup = false
                 file_check_attempts = 5
                 file_check_interval_seconds = 5
@@ -432,9 +432,9 @@ class TestServiceEndToEnd(unittest.TestCase):
                 [[instruments]]
                 name = "LARMOR"
                 enabled = true
-                lastrun_file = "{lastrun}"
-                archive_dir = "{archive}"
-                local_dir = "{local}"
+                lastrun_file = "{lastrun.as_posix()}"
+                archive_dir = "{archive.as_posix()}"
+                local_dir = "{local.as_posix()}"
                 """,
                 encoding="utf-8",
             )
