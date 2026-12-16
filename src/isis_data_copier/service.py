@@ -320,6 +320,7 @@ class ISISDataCopierService:
             local_dir=inst.local_dir,
             max_bytes=inst.max_size_bytes,
             protected_files=protected_files,
+            allowed_extensions=(inst.file_extension,),
         )
         if result.deleted_files:
             freed_bytes = result.initial_bytes - result.final_bytes

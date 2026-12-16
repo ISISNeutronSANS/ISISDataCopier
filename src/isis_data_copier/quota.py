@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +30,16 @@ def enforce_quota(
     local_dir: Path,
     max_bytes: int,
     protected_files: set[Path] | None = None,
+    allowed_extensions: tuple[str, ...] | None = None,
+    stale_part_max_age_seconds: float = 3600.0,
 ) -> QuotaResult:
     """Enforce a maximum total size on ``local_dir`` by deleting oldest files first.
 
     Files are ordered by modification time (``st_mtime``) ascending so the oldest
     datasets are removed first. In-progress temporary ``.part`` files and any
-    paths in ``protected_files`` are never deleted.
+    paths in ``protected_files`` are never deleted. Orphaned ``.part`` files
+    older than ``stale_part_max_age_seconds`` are cleaned up. If ``allowed_extensions``
+    is provided, only files ending with one of those extensions are candidates for deletion.
     """
     if not local_dir.exists():
         return QuotaResult(
@@ -45,16 +50,29 @@ def enforce_quota(
             deleted_files=(),
         )
 
-    protected = {p.resolve() for p in (protected_files or set())}
+    resolved_local = local_dir.resolve()
+    system_roots = {Path("/").resolve()}
+    for root_name in ("etc", "var", "home", "root", "usr", "bin"):
+        p = Path(f"/{root_name}")
+        if p.exists():
+            system_roots.add(p.resolve())
+    if resolved_local in system_roots:
+        raise ValueError(f"Refusing to enforce quota on protected system directory: {local_dir}")
 
+    protected = {p.resolve() for p in (protected_files or set())}
+    normalized_exts = (
+        {ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in allowed_extensions}
+        if allowed_extensions is not None
+        else None
+    )
+
+    now = time.time()
     entries: list[tuple[float, str, Path, int]] = []
     total_bytes = 0
 
     for root, _dirs, files in os.walk(local_dir):
         root_path = Path(root)
         for name in files:
-            if _is_temp_part_file(name):
-                continue
             file_path = root_path / name
             try:
                 if file_path.is_symlink():
@@ -62,7 +80,23 @@ def enforce_quota(
                 st = file_path.stat()
             except OSError:
                 continue
+
+            if _is_temp_part_file(name):
+                # Check for abandoned/stale temporary files from crashed runs
+                if stale_part_max_age_seconds > 0 and (now - st.st_mtime) > stale_part_max_age_seconds:
+                    try:
+                        file_path.unlink()
+                        logger.info("Removed stale orphaned temporary file: %s", file_path)
+                    except OSError:
+                        pass
+                continue
+
             total_bytes += st.st_size
+
+            # If extensions are restricted, only consider matching files for deletion
+            if normalized_exts is not None and file_path.suffix.lower() not in normalized_exts:
+                continue
+
             entries.append((st.st_mtime, str(file_path), file_path, st.st_size))
 
     initial_bytes = total_bytes
@@ -91,6 +125,16 @@ def enforce_quota(
             continue
         total_bytes -= size
         deleted.append(file_path)
+
+    # Prune empty subdirectories left behind by deleted datasets
+    for root, _dirs, _files in os.walk(local_dir, topdown=False):
+        dir_p = Path(root)
+        if dir_p != local_dir:
+            try:
+                if not any(dir_p.iterdir()):
+                    dir_p.rmdir()
+            except OSError:
+                pass
 
     return QuotaResult(
         directory=local_dir,
