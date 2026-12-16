@@ -32,6 +32,7 @@ def enforce_quota(
     protected_files: set[Path] | None = None,
     allowed_extensions: tuple[str, ...] | None = None,
     stale_part_max_age_seconds: float = 3600.0,
+    min_retention_seconds: float = 0.0,
 ) -> QuotaResult:
     """Enforce a maximum total size on ``local_dir`` by deleting oldest files first.
 
@@ -95,6 +96,10 @@ def enforce_quota(
 
             # If extensions are restricted, only consider matching files for deletion
             if normalized_exts is not None and file_path.suffix.lower() not in normalized_exts:
+                continue
+
+            # If min_retention_seconds is configured, protect recently created/modified files
+            if min_retention_seconds > 0 and (now - st.st_mtime) < min_retention_seconds:
                 continue
 
             entries.append((st.st_mtime, str(file_path), file_path, st.st_size))
