@@ -28,6 +28,9 @@ log_level = "INFO"
 # value and wait for the next change. Set true to also copy the current run on startup.
 copy_on_startup = false
 
+# Maximum number of missed runs to catch up when lastrun jumps ahead (default 50).
+max_catchup_runs = 50
+
 # Recheck settings when lastrun.txt updates before the .nxs file appears on disk.
 file_check_attempts = 5
 file_check_interval_seconds = 5
@@ -38,6 +41,12 @@ file_stability_seconds = 2
 # Retry settings if the file is still being written to or fails verification during copy.
 copy_retries = 3
 copy_retry_delay_seconds = 5
+
+# Validate NeXus/HDF5 container integrity before marking file as copied.
+verify_nexus_integrity = false
+
+# Protect recently created/modified files from quota eviction (hours, default 0).
+min_retention_hours = 0.0
 
 # Read/write buffer size in bytes for copying and SHA-256 verification (default 4 MiB).
 chunk_size_bytes = 4194304

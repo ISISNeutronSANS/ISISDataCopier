@@ -133,10 +133,37 @@ def sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> tuple[str, int
     return digest.hexdigest(), total_bytes
 
 
+HDF5_MAGIC_BYTES = b"\x89HDF\r\n\x1a\n"
+
+
+def is_valid_hdf5_file(path: Path) -> bool:
+    """Verify that path has a valid HDF5 magic header, and if h5py is available, can be opened."""
+    try:
+        with path.open("rb") as fh:
+            magic = fh.read(8)
+            if magic != HDF5_MAGIC_BYTES:
+                return False
+    except OSError:
+        return False
+
+    try:
+        import h5py
+        with h5py.File(path, "r") as h5_file:
+            _ = list(h5_file.keys())
+        return True
+    except ImportError:
+        # h5py is not installed; magic header check passed
+        return True
+    except Exception:
+        # File is corrupt or incomplete according to h5py
+        return False
+
+
 def copy_and_verify(
     source: Path,
     dest_dir: Path,
     chunk_size: int = 4 * 1024 * 1024,
+    verify_nexus: bool = False,
 ) -> CopyResult:
     """Copy ``source`` into ``dest_dir`` atomically and verify with SHA-256.
 
@@ -145,7 +172,8 @@ def copy_and_verify(
     2. Otherwise stream ``source`` into a temporary ``.part`` file in ``dest_dir``
        while hashing the source bytes, fsync the temporary file, then re-read
        the temporary file from disk to verify size and SHA-256.
-    3. Preserve source modification time and atomically rename into place.
+    3. If ``verify_nexus`` is True and file is a NeXus dataset, verify HDF5 validity.
+    4. Preserve source modification time and atomically rename into place.
     """
     if not source.is_file():
         raise FileNotFoundError(f"Source file does not exist: {source}")
@@ -209,6 +237,12 @@ def copy_and_verify(
                 f"expected size={bytes_copied} sha256={src_digest}, "
                 f"got size={dest_size} sha256={dest_digest}"
             )
+
+        if verify_nexus and (source.suffix.lower() in {".nxs", ".h5", ".hdf5"}):
+            if not is_valid_hdf5_file(tmp_path):
+                raise CopyVerificationError(
+                    f"NeXus/HDF5 container validation failed for {dest_path}"
+                )
 
         os.utime(tmp_path, (src_stat_after.st_atime, src_stat_after.st_mtime))
         os.replace(tmp_path, dest_path)
